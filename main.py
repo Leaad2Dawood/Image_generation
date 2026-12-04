@@ -1,8 +1,10 @@
 import os
+import shutil
 from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from langchain.agents import create_agent
@@ -11,18 +13,30 @@ from langchain_core.messages import ToolMessage
 
 from tools.image_generation import generate_image
 from tools.web_search import web_search_tool
-from fastapi.middleware.cors import CORSMiddleware
-
 
 
 # =====================================
-# 1. LOAD ENVIRONMENT VARIABLES
+# 1. ENVIRONMENT
 # =====================================
 
 load_dotenv()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+
+# Optional: comma-separated list, e.g. "https://your-site.netlify.app"
+# Defaults to "*" (any origin).
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv("ALLOWED_ORIGINS", "*").split(",")
+    if o.strip()
+]
+
+# Public URL of this backend. Render sets RENDER_EXTERNAL_URL automatically.
+PUBLIC_BASE_URL = (
+    os.getenv("PUBLIC_BASE_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or ""
+).rstrip("/")
 
 
 # =====================================
@@ -30,16 +44,14 @@ TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 # =====================================
 
 OUTPUT_DIR = Path("generated_images").resolve()
-
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+IMAGE_MARKERS = ("IMAGE_GENERATED:", "File location:")
+
 
 # =====================================
-# 3. INITIALIZE GROQ LLM
-# =====================================
-
-# =====================================
-# 4. REGISTER AGENT TOOLS
+# 3. AGENT TOOLS
 # =====================================
 
 tools = [generate_image]
@@ -49,7 +61,7 @@ if web_search_tool is not None:
 
 
 # =====================================
-# 5. SYSTEM PROMPT
+# 4. SYSTEM PROMPT
 # =====================================
 
 SYSTEM_PROMPT = """
@@ -102,13 +114,14 @@ IMPORTANT:
 - Never claim an image was generated if the tool failed.
 - Never invent search results.
 - Never invent image URLs.
+- Do not put image links or file paths in your reply. The app displays the image automatically.
 - Be helpful, professional and accurate.
 
 """
 
 
 # =====================================
-# 6. CREATE LANGCHAIN AGENT
+# 5. LANGCHAIN AGENT
 # =====================================
 
 agent = None
@@ -129,23 +142,22 @@ if GROQ_API_KEY:
 
 
 # =====================================
-# 7. INITIALIZE FASTAPI
+# 6. FASTAPI APP
 # =====================================
 
 app = FastAPI(
     title="AI Personal Assistant API",
     description="AI assistant with web search and image generation.",
-    version="1.0.0"
+    version="1.1.0"
 )
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-
-# Serve generated images through HTTP.
 app.mount(
     "/generated_images",
     StaticFiles(directory=str(OUTPUT_DIR)),
@@ -154,79 +166,91 @@ app.mount(
 
 
 # =====================================
-# 8. REQUEST MODELS
+# 7. REQUEST MODELS
 # =====================================
 
 class ChatRequest(BaseModel):
-
     message: str = Field(min_length=1, max_length=10000)
-
     history: list[dict] = Field(default_factory=list)
 
 
 class ImageRequest(BaseModel):
-
     prompt: str = Field(min_length=1, max_length=5000)
 
 
 # =====================================
-# 9. IMAGE PATH EXTRACTOR
+# 8. IMAGE HELPERS
 # =====================================
 
-def extract_image_path(tool_messages):
+def public_url(path: str) -> str:
+    """Absolute URL when the public base is known, otherwise relative."""
+    return f"{PUBLIC_BASE_URL}{path}" if PUBLIC_BASE_URL else path
 
+
+def image_url_from_text(text: str):
+    """
+    Find an image path in tool output and return its public URL.
+
+    If the tool saved the file outside generated_images/, the file is
+    copied into generated_images/ so it can be served.
+    """
+    for marker in IMAGE_MARKERS:
+
+        if marker not in text:
+            continue
+
+        raw = text.split(marker, 1)[1].split("\n")[0].strip().strip("'\"")
+
+        if not raw:
+            continue
+
+        name = Path(raw).name
+
+        if Path(name).suffix.lower() not in IMAGE_EXTENSIONS:
+            print(f"[image] Unsupported file type: {raw}")
+            continue
+
+        target = OUTPUT_DIR / name
+
+        # Already in the served folder.
+        if target.is_file():
+            return public_url(f"/generated_images/{name}")
+
+        # Saved somewhere else: find it and copy it in.
+        for candidate in (Path(raw), Path.cwd() / raw):
+            try:
+                if candidate.is_file():
+                    shutil.copy2(candidate, target)
+                    return public_url(f"/generated_images/{name}")
+            except OSError as error:
+                print(f"[image] Copy failed for {candidate}: {error}")
+
+        print(f"[image] File not found: {raw} | served dir: {OUTPUT_DIR}")
+
+    return None
+
+
+def extract_image_path(tool_messages):
+    """Return the image URL from the first ToolMessage that contains one."""
     for message in tool_messages:
 
         if not isinstance(message, ToolMessage):
             continue
 
-        content = message.content
-
-        if not isinstance(content, str):
-            continue
-
-        image_path = None
-
-        # New image tool response.
-        if "IMAGE_GENERATED:" in content:
-
-            image_path = (
-                content.split("IMAGE_GENERATED:", 1)[1]
-                .split("\n")[0]
-                .strip()
-            )
-
-        # Support your older image tool response.
-        elif "File location:" in content:
-
-            image_path = (
-                content.split("File location:", 1)[1]
-                .split("\n")[0]
-                .strip()
-            )
-
-        if image_path:
-
-            path = Path(image_path).resolve()
-
-            # Ensure the image belongs to our image directory.
-            if not path.is_relative_to(OUTPUT_DIR):
-                continue
-
-            if path.is_file():
-
-                return f"/generated_images/{path.name}"
+        if isinstance(message.content, str):
+            url = image_url_from_text(message.content)
+            if url:
+                return url
 
     return None
 
 
 # =====================================
-# 10. HEALTH CHECK
+# 9. HEALTH CHECK
 # =====================================
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def home():
-
     return {
         "status": "online",
         "message": "AI Personal Assistant API is running.",
@@ -238,7 +262,7 @@ def home():
 
 
 # =====================================
-# 11. CHAT POST ENDPOINT
+# 10. CHAT ENDPOINT
 # =====================================
 
 @app.post("/chat")
@@ -247,48 +271,31 @@ def chat(request: ChatRequest):
     try:
         if agent is None:
             raise RuntimeError(
-                "GROQ_API_KEY is missing. Add it to a .env file."
+                "GROQ_API_KEY is missing. Add it to the environment variables."
             )
 
-        # Accept only user and assistant history.
+        # Accept only user and assistant text history.
         conversation = []
 
         for item in request.history:
 
             role = item.get("role")
-
-            if role not in ["user", "assistant"]:
-                continue
-
             content = item.get("content")
 
-            if isinstance(content, str):
+            if role in ("user", "assistant") and isinstance(content, str):
+                conversation.append({"role": role, "content": content})
 
-                conversation.append({
-                    "role": role,
-                    "content": content
-                })
+        conversation.append({"role": "user", "content": request.message})
 
-        # Add current user message.
-        conversation.append({
-            "role": "user",
-            "content": request.message
-        })
-
-        # Execute LangChain agent.
-        response = agent.invoke({
-            "messages": conversation
-        })
-
+        response = agent.invoke({"messages": conversation})
         messages = response["messages"]
 
-        # Extract final AI response.
+        # Final AI answer (last AI message without tool calls).
         final_message = next(
             (
-                message
-                for message in reversed(messages)
-                if getattr(message, "type", None) == "ai"
-                and not getattr(message, "tool_calls", [])
+                m for m in reversed(messages)
+                if getattr(m, "type", None) == "ai"
+                and not getattr(m, "tool_calls", [])
             ),
             None
         )
@@ -301,22 +308,12 @@ def chat(request: ChatRequest):
         if not isinstance(answer, str):
             answer = str(answer)
 
-        # Extract generated image.
+        # Image created during THIS request only.
+        # (Skip the earlier history, which holds no ToolMessages anyway.)
         image_url = extract_image_path(messages)
 
-        # Return updated conversation history.
-        updated_history = [
-            {
-                "role": message.get("role"),
-                "content": message.get("content")
-            }
-            for message in conversation
-        ]
-
-        updated_history.append({
-            "role": "assistant",
-            "content": answer
-        })
+        updated_history = list(conversation)
+        updated_history.append({"role": "assistant", "content": answer})
 
         return {
             "success": True,
@@ -326,26 +323,19 @@ def chat(request: ChatRequest):
         }
 
     except Exception as error:
-
-        raise HTTPException(
-            status_code=500,
-            detail=str(error)
-        )
+        print(f"[chat] Error: {error}")
+        raise HTTPException(status_code=500, detail=str(error))
 
 
 # =====================================
-# 12. DIRECT IMAGE GENERATION ENDPOINT
+# 11. DIRECT IMAGE ENDPOINT
 # =====================================
 
 @app.post("/generate-image")
 def generate_image_api(request: ImageRequest):
 
     try:
-
-        # Directly invoke FLUX image generation.
-        result = generate_image.invoke({
-            "prompt": request.prompt
-        })
+        result = generate_image.invoke({"prompt": request.prompt})
 
         if not isinstance(result, str):
             raise RuntimeError("Unexpected image tool response.")
@@ -353,38 +343,10 @@ def generate_image_api(request: ImageRequest):
         if result.startswith("ERROR:"):
             raise RuntimeError(result)
 
-        # Extract image path.
-        image_url = None
-
-        if "IMAGE_GENERATED:" in result:
-
-            image_path = (
-                result.split("IMAGE_GENERATED:", 1)[1]
-                .split("\n")[0]
-                .strip()
-            )
-
-            path = Path(image_path).resolve()
-
-            if path.is_relative_to(OUTPUT_DIR) and path.is_file():
-
-                image_url = f"/generated_images/{path.name}"
-
-        elif "File location:" in result:
-
-            image_path = (
-                result.split("File location:", 1)[1]
-                .split("\n")[0]
-                .strip()
-            )
-
-            path = Path(image_path).resolve()
-
-            if path.is_relative_to(OUTPUT_DIR) and path.is_file():
-
-                image_url = f"/generated_images/{path.name}"
+        image_url = image_url_from_text(result)
 
         if not image_url:
+            print(f"[generate-image] Tool output was: {result[:500]}")
             raise RuntimeError(
                 "Image was not saved or its path could not be verified."
             )
@@ -397,15 +359,12 @@ def generate_image_api(request: ImageRequest):
         }
 
     except Exception as error:
-
-        raise HTTPException(
-            status_code=500,
-            detail=str(error)
-        )
+        print(f"[generate-image] Error: {error}")
+        raise HTTPException(status_code=500, detail=str(error))
 
 
 # =====================================
-# 13. TERMINAL CHAT (OPTIONAL)
+# 12. TERMINAL CHAT (OPTIONAL)
 # =====================================
 
 def main():
@@ -413,11 +372,9 @@ def main():
     print("\n===================================")
     print("       AI PERSONAL ASSISTANT")
     print("===================================")
-
     print("Tools:")
     print("- Web Search: Tavily")
     print("- Image Generation: FLUX.2 Dev")
-
     print("\nType 'exit' to stop.\n")
 
     conversation = []
@@ -429,54 +386,35 @@ def main():
         if not user_input:
             continue
 
-        if user_input.lower() in ["exit", "quit", "bye"]:
+        if user_input.lower() in ("exit", "quit", "bye"):
             print("\nAssistant: Goodbye!")
             break
 
-        conversation.append({
-            "role": "user",
-            "content": user_input
-        })
+        if agent is None:
+            print("\nError: GROQ_API_KEY is missing. Add it to a .env file.")
+            continue
+
+        previous = list(conversation)
+        conversation.append({"role": "user", "content": user_input})
 
         try:
-            if agent is None:
-                print(
-                    "\nError: GROQ_API_KEY is missing. "
-                    "Add it to a .env file."
-                )
-                conversation.pop()
-                continue
-
-            response = agent.invoke({
-                "messages": conversation
-            })
-
+            response = agent.invoke({"messages": conversation})
             conversation = response["messages"]
-
             final_message = conversation[-1]
 
             print("\nAssistant:")
 
             if isinstance(final_message.content, str):
                 print(final_message.content)
-
             else:
                 for block in final_message.content:
-
                     if block.get("type") == "text":
                         print(block.get("text", ""))
 
         except Exception as error:
-
             print("\nError:", error)
+            conversation = previous  # roll back to the state before this turn
 
-            conversation.pop()
-
-
-# =====================================
-# 14. RUN TERMINAL APPLICATION
-# =====================================
 
 if __name__ == "__main__":
-
     main()
